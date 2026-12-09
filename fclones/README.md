@@ -492,14 +492,15 @@ The following options can be passed to `--threads`. The more specific options ov
 - `dev:<device>:<r>,<s>` – sets the size of the thread-pool `r` used for random I/O and `s` used for 
    sequential I/O on the block device with the given name. The name of the device is OS-dependent. 
    Note this is not the same as the partition name or mount point.
-- `ssd:<r>,<s>` – sets the sizes of the thread-pools used for I/O on solid-state drives. Unset by default. 
+- `ssd:<r>,<s>` – sets the sizes of the thread-pools used for I/O on solid-state drives.
+   Defaults to `4n,4n`, where `n` is the number of CPU cores.
 - `hdd:<r>,<s>` – sets the sizes of the thread-pools used for I/O on spinning drives. 
-   Defaults to `8,1`
+   Defaults to `1,1`
 - `removable:<r>,<s>` –  sets the size of the thread-pools used for I/O 
    on removable devices (e.g. USB sticks). Defaults to `4,1`
 - `unknown:<r>,<s>` –  sets the size of the thread-pools used for I/O on devices of unknown type.
    Sometimes the device type can't be determined e.g. if it is mounted as NAS.
-   Defaults to `4,1`
+   Defaults to `4n,1`, where `n` is the number of CPU cores.
 - `default:<r>,<s>` – sets the pool sizes to be used by all unset options
 - `<r>,<s>` - same as `default:<r>,<s>`  
 - `<n>` - same as `default:<n>,<n>`
