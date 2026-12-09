@@ -440,7 +440,7 @@ impl FsCommand {
                 let target = target.path.quote();
                 let link = link.path.quote();
                 result.push(format!("move {} {}", link, tmp.quote()));
-                result.push(format!("mklink {} {}", target, link));
+                result.push(format!("mklink {} {}", link, target));
                 result.push(format!("del {}", tmp.quote()));
             }
             FsCommand::HardLink { target, link, .. } => {
@@ -448,7 +448,7 @@ impl FsCommand {
                 let target = target.path.quote();
                 let link = link.path.quote();
                 result.push(format!("move {} {}", link, tmp.quote()));
-                result.push(format!("mklink /H {} {}", target, link));
+                result.push(format!("mklink /H {} {}", link, target));
                 result.push(format!("del {}", tmp.quote()));
             }
             FsCommand::RefLink { target, link, .. } => {
@@ -1226,6 +1226,42 @@ mod test {
             assert!(file_path_1.exists());
             assert!(file_path_2.exists());
             assert_eq!(read_file(&file_path_2), "foo");
+        })
+    }
+
+    /// `mklink` takes the link path first and the target second
+    /// (`mklink [/H] <link> <target>`), unlike `ln`.
+    #[test]
+    #[cfg(windows)]
+    fn test_windows_link_shell_commands_put_link_before_target() {
+        with_dir("dedupe/windows_link_shell_str", |root| {
+            let file_path_1 = root.join("file_1");
+            let file_path_2 = root.join("file_2");
+            write_file(&file_path_1, "foo");
+            write_file(&file_path_2, "foo");
+            let target = Path::from(&file_path_1).quote();
+            let link = Path::from(&file_path_2).quote();
+
+            let file_1 = Arc::new(PathAndMetadata::new(Path::from(&file_path_1)).unwrap());
+            let file_2 = PathAndMetadata::new(Path::from(&file_path_2)).unwrap();
+
+            let hard_link = FsCommand::HardLink {
+                target: file_1.clone(),
+                link: file_2.clone(),
+            };
+            assert_eq!(
+                hard_link.to_shell_str()[1],
+                format!("mklink /H {link} {target}")
+            );
+
+            let soft_link = FsCommand::SoftLink {
+                target: file_1,
+                link: file_2,
+            };
+            assert_eq!(
+                soft_link.to_shell_str()[1],
+                format!("mklink {link} {target}")
+            );
         })
     }
 
