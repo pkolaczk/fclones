@@ -128,7 +128,7 @@ pub fn from_stfu8(encoded: &str) -> Result<OsString, DecodeError> {
 
 const SPECIAL_CHARS: [char; 25] = [
     '|', '&', ';', '<', '>', '(', ')', '{', '}', '$', '`', '\\', '\'', '"', ' ', '\t', '*', '?',
-    '+', '[', ']', '#', '˜', '=', '%',
+    '+', '[', ']', '#', '~', '=', '%',
 ];
 
 /// Escapes special characters in a string, so that it will retain its literal meaning when used as
@@ -402,6 +402,7 @@ mod test {
         assert_eq!(quote(OsString::from("a*b")), "'a*b'");
         assert_eq!(quote(OsString::from("a?b")), "'a?b'");
         assert_eq!(quote(OsString::from("$ab")), "'$ab'");
+        assert_eq!(quote(OsString::from("~ab")), "'~ab'");
         assert_eq!(quote(OsString::from("a(b)")), "'a(b)'");
         assert_eq!(quote(OsString::from("a\\b")), "'a\\b'");
     }
