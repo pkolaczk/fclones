@@ -1126,6 +1126,7 @@ mod test {
     }
 
     #[test]
+    #[cfg(unix)]
     fn test_hard_link_command_handles_long_filename() {
         with_dir("dedupe/hard_link_long_filename", |root| {
             let log = StdLog::new();
