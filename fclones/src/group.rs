@@ -1037,7 +1037,7 @@ fn group_by_prefix(
         FileAccess::Random,
         |(fi, _)| {
             progress.inc(1);
-            let prefix_len = if fi.len <= prefix_len {
+            let prefix_len = if ctx.config.max_prefix_size.is_some() || fi.len <= prefix_len {
                 prefix_len
             } else {
                 ctx.devices[fi.get_device_index()].min_prefix_len()
@@ -1074,6 +1074,7 @@ fn suffix_threshold<'a>(
 
 fn group_by_suffix(
     ctx: &GroupCtx<'_>,
+    prefix_len: FileLen,
     groups: Vec<FileGroup<FileInfo>>,
 ) -> Vec<FileGroup<FileInfo>> {
     let mut groups = groups;
@@ -1083,9 +1084,20 @@ fn group_by_suffix(
         .config
         .max_suffix_size
         .unwrap_or_else(|| suffix_len(&ctx.devices, flat_iter(&groups)));
-    let suffix_threshold = suffix_threshold(&ctx.devices, flat_iter(&groups));
-    let pre_filter =
-        |g: &FileGroup<FileInfo>| g.file_len >= suffix_threshold && g.unique_count() > 1;
+    let suffix_threshold = if ctx.config.max_suffix_size.is_some() {
+        prefix_len
+    } else {
+        max(
+            prefix_len,
+            suffix_threshold(&ctx.devices, flat_iter(&groups)),
+        )
+    };
+    let pre_filter = |g: &FileGroup<FileInfo>| {
+        suffix_len > FileLen(0)
+            && g.file_len > prefix_len
+            && g.file_len >= suffix_threshold
+            && g.unique_count() > 1
+    };
     let file_count = unique_file_count(groups.iter().filter(|g| pre_filter(g)));
     let progress = ctx.log.progress_bar(
         &ctx.phases.format(Phase::GroupBySuffix),
@@ -1100,7 +1112,8 @@ fn group_by_suffix(
         FileAccess::Random,
         |(fi, old_hash)| {
             progress.inc(1);
-            let chunk = FileChunk::new(&fi.path, fi.len.as_pos() - suffix_len, suffix_len);
+            let chunk_len = min(suffix_len, fi.len - prefix_len);
+            let chunk = FileChunk::new(&fi.path, fi.len.as_pos() - chunk_len, chunk_len);
             ctx.hasher
                 .hash_file_or_log_err(&chunk, |_| {})
                 .map(|new_hash| old_hash ^ new_hash)
@@ -1241,7 +1254,7 @@ pub fn group_files(config: &GroupConfig, log: &dyn Log) -> Result<Vec<FileGroup<
                 .max_prefix_size
                 .unwrap_or_else(|| prefix_len(&ctx.devices, flat_iter(&size_groups_pruned)));
             let prefix_groups = group_by_prefix(&ctx, prefix_len, size_groups_pruned);
-            let suffix_groups = group_by_suffix(&ctx, prefix_groups);
+            let suffix_groups = group_by_suffix(&ctx, prefix_len, prefix_groups);
             if !ctx.config.skip_content_hash {
                 group_by_contents(&ctx, prefix_len, suffix_groups)
             } else {
@@ -1727,6 +1740,88 @@ mod test {
             assert_eq!(results[0].files.len(), 1);
             assert_eq!(results[1].files.len(), 1);
         });
+    }
+
+    #[test]
+    fn large_max_suffix_size_exceeding_file_len() {
+        with_dir("main/large_max_suffix_size_exceeding_file_len", |root| {
+            let file1 = root.join("file1");
+            let file2 = root.join("file2");
+            let file3 = root.join("file3");
+            let body = vec![0xABu8; 100 * 1024 - 4];
+            write_test_file(&file1, &body, b"", b"same");
+            write_test_file(&file2, &body, b"", b"same");
+            write_test_file(&file3, &body, b"", b"diff");
+
+            let log = test_log();
+            let config = GroupConfig {
+                paths: vec![file1.into(), file2.into(), file3.into()],
+                max_suffix_size: Some(FileLen(512 * 1024)),
+                skip_content_hash: true,
+                ..GroupConfig::default()
+            };
+
+            let results = group_files(&config, &log).unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].files.len(), 2);
+        });
+    }
+
+    #[test]
+    fn max_prefix_size_respected_for_larger_files() {
+        with_dir("main/max_prefix_size_respected_for_larger_files", |root| {
+            let file1 = root.join("file1");
+            let file2 = root.join("file2");
+            let head = vec![0u8; 8192];
+            let tail = vec![2u8; 128 * 1024 - 8192 - 1];
+            write_test_file(&file1, &head, b"A", &tail);
+            write_test_file(&file2, &head, b"B", &tail);
+
+            let log = test_log();
+            let config = GroupConfig {
+                paths: vec![file1.into(), file2.into()],
+                max_prefix_size: Some(FileLen(16 * 1024)),
+                skip_content_hash: true,
+                ..GroupConfig::default()
+            };
+
+            let results = group_files(&config, &log).unwrap();
+            assert!(results.is_empty());
+        });
+    }
+
+    #[test]
+    fn large_max_prefix_and_suffix_do_not_collide_distinct_groups() {
+        with_dir(
+            "main/large_max_prefix_and_suffix_do_not_collide_distinct_groups",
+            |root| {
+                let a1 = root.join("a1");
+                let a2 = root.join("a2");
+                let b1 = root.join("b1");
+                let b2 = root.join("b2");
+                let content_a = vec![0x11u8; 100 * 1024];
+                let content_b = vec![0x22u8; 100 * 1024];
+                write_test_file(&a1, &content_a, b"", b"");
+                write_test_file(&a2, &content_a, b"", b"");
+                write_test_file(&b1, &content_b, b"", b"");
+                write_test_file(&b2, &content_b, b"", b"");
+
+                let log = test_log();
+                let config = GroupConfig {
+                    paths: vec![a1.into(), a2.into(), b1.into(), b2.into()],
+                    max_prefix_size: Some(FileLen(512 * 1024)),
+                    max_suffix_size: Some(FileLen(512 * 1024)),
+                    skip_content_hash: true,
+                    ..GroupConfig::default()
+                };
+
+                let results = group_files(&config, &log).unwrap();
+                assert_eq!(results.len(), 2);
+                assert_eq!(results[0].files.len(), 2);
+                assert_eq!(results[1].files.len(), 2);
+                assert_ne!(results[0].file_hash, results[1].file_hash);
+            },
+        );
     }
 
     #[test]
