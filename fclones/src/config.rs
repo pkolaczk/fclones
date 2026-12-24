@@ -579,6 +579,15 @@ pub enum Priority {
     LeastNested,
 }
 
+/// Parses `--rf-over` value for deduplication commands as `usize >= 1`.
+fn parse_rf_over(s: &str) -> Result<usize, String> {
+    let value: usize = s.parse().map_err(|e| format!("{e}"))?;
+    if value < 1 {
+        return Err(String::from("value must be at least 1"));
+    }
+    Ok(value)
+}
+
 /// Configures which files should be removed
 #[derive(clap::Args, Debug, Default)]
 #[command(disable_version_flag = true)]
@@ -609,7 +618,7 @@ pub struct DedupeConfig {
     /// `--rf-over` value in the earlier `fclones group` run.
     #[arg(
         short = 'n', long, value_name = "COUNT",
-        value_parser = clap::value_parser!(u64).range(1..)
+        value_parser = parse_rf_over
     )]
     pub rf_over: Option<usize>,
 
@@ -820,5 +829,25 @@ mod test {
     fn test_complete_command() {
         let config: Config = Config::try_parse_from(vec!["fclones", "complete", "zsh"]).unwrap();
         assert_matches!(config.command, Command::Complete { shell } if shell == clap_complete::Shell::Zsh);
+    }
+
+    #[test]
+    fn test_dedupe_rf_over_option() {
+        let config = Config::try_parse_from(["fclones", "remove", "-n", "1"]).unwrap();
+        assert_matches!(config.command, Command::Remove(c) if c.rf_over == Some(1));
+
+        let config = Config::try_parse_from(["fclones", "link", "--rf-over", "2"]).unwrap();
+        assert_matches!(config.command, Command::Link { config, .. } if config.rf_over == Some(2));
+
+        let config = Config::try_parse_from(["fclones", "move", "-n", "3", "dest"]).unwrap();
+        assert_matches!(config.command, Command::Move { config, .. } if config.rf_over == Some(3));
+
+        let config = Config::try_parse_from(["fclones", "dedupe", "-n", "1"]).unwrap();
+        assert_matches!(config.command, Command::Dedupe { config } if config.rf_over == Some(1));
+    }
+
+    #[test]
+    fn test_dedupe_rf_over_rejects_zero() {
+        assert!(Config::try_parse_from(["fclones", "remove", "-n", "0"]).is_err());
     }
 }
