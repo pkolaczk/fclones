@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 use std::cmp::{max, min, Reverse};
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::env::{args_os, current_dir};
 use std::ffi::{OsStr, OsString};
@@ -58,13 +57,13 @@ where
     F: Fn(T) -> (K, V),
 {
     item_type: PhantomData<T>,
-    groups: BTreeMap<K, SmallVec<[V; 1]>>,
+    groups: HashMap<K, SmallVec<[V; 1]>>,
     split_fn: F,
 }
 
 impl<T, K, V, F> GroupMap<T, K, V, F>
 where
-    K: Eq + Hash + Ord,
+    K: Eq + Hash,
     F: Fn(T) -> (K, V),
 {
     /// Creates a new empty map.
@@ -74,13 +73,21 @@ where
     pub fn new(split_fn: F) -> GroupMap<T, K, V, F> {
         GroupMap {
             item_type: PhantomData,
-            groups: BTreeMap::new(),
+            groups: HashMap::new(),
+            split_fn,
+        }
+    }
+
+    /// Creates a new empty map with pre-allocated capacity.
+    pub fn with_capacity(capacity: usize, split_fn: F) -> GroupMap<T, K, V, F> {
+        GroupMap {
+            item_type: PhantomData,
+            groups: HashMap::with_capacity(capacity),
             split_fn,
         }
     }
 
     /// Adds an item to the map.
-    /// Note, this doesn't take `&mut self` so this can be called from safely from many threads.
     pub fn add(&mut self, item: T) {
         let (key, new_item) = (self.split_fn)(item);
         self.groups.entry(key).or_default().push(new_item);
@@ -93,7 +100,7 @@ where
     F: Fn(T) -> (K, V),
 {
     type Item = (K, SmallVec<[V; 1]>);
-    type IntoIter = <BTreeMap<K, SmallVec<[V; 1]>> as IntoIterator>::IntoIter;
+    type IntoIter = <HashMap<K, SmallVec<[V; 1]>> as IntoIterator>::IntoIter;
 
     fn into_iter(self) -> Self::IntoIter {
         self.groups.into_iter()
@@ -428,6 +435,25 @@ impl<F: AsRef<Path> + AsRef<FileId>> FileGroup<F> {
 
     /// The number of subgroups of paths with distinct root prefix.
     fn subgroup_count(&self, filter: &FileGroupFilter) -> usize {
+        if self.files.len() <= 1 {
+            return self.files.len();
+        }
+        if filter.root_paths.is_empty() {
+            if !filter.group_by_id {
+                return self.files.len();
+            }
+            if self.files.len() == 2 {
+                return if FileId::of(&self.files[0]) == FileId::of(&self.files[1]) {
+                    1
+                } else {
+                    2
+                };
+            }
+            let mut ids: SmallVec<[FileId; 8]> = self.files.iter().map(FileId::of).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            return ids.len();
+        }
         FileSubGroup::group(&self.files, &filter.root_paths, filter.group_by_id).len()
     }
 
@@ -797,7 +823,7 @@ fn group_by_size(ctx: &GroupCtx<'_>, files: Vec<Vec<FileInfo>>) -> Vec<FileGroup
         ProgressBarLength::Items(file_count as u64),
     );
 
-    let mut groups = GroupMap::new(|info: FileInfo| (info.len, info));
+    let mut groups = GroupMap::with_capacity(file_count, |info: FileInfo| (info.len, info));
     for files in files.into_iter() {
         for file in files.into_iter() {
             progress.inc(1);
@@ -884,7 +910,9 @@ fn update_file_locations(ctx: &GroupCtx<'_>, groups: &mut (impl FileCollection +
     let err_counters = atomic_counter_vec(ctx.devices.len());
     groups.for_each_mut(|fi| {
         let device: &DiskDevice = &ctx.devices[fi.get_device_index()];
-        if device.disk_kind != sysinfo::DiskKind::SSD {
+        if device.disk_kind != sysinfo::DiskKind::SSD
+            && !device.fiemap_unsupported.load(Ordering::Relaxed)
+        {
             if let Err(e) = fi.fetch_physical_location() {
                 // Do not print a notice about slower access when fetching file extents has
                 // failed because a file vanished -- now it will never be accessed anyhow.
@@ -917,6 +945,7 @@ fn handle_fetch_physical_location_err(
     let device = &ctx.devices[file_info.get_device_index()];
     let counter = &err_counters[device.index];
     if crate::error::error_kind(&error) == io::ErrorKind::Unsupported {
+        device.fiemap_unsupported.store(true, Ordering::Relaxed);
         if counter.swap(MAX_ERR_COUNT_TO_LOG, Ordering::Release) < MAX_ERR_COUNT_TO_LOG {
             ctx.log.warn(format!(
                 "File system {} on device {} doesn't support FIEMAP ioctl API. \
@@ -1074,6 +1103,7 @@ fn suffix_threshold<'a>(
 
 fn group_by_suffix(
     ctx: &GroupCtx<'_>,
+    prefix_len: FileLen,
     groups: Vec<FileGroup<FileInfo>>,
 ) -> Vec<FileGroup<FileInfo>> {
     let mut groups = groups;
@@ -1084,8 +1114,9 @@ fn group_by_suffix(
         .max_suffix_size
         .unwrap_or_else(|| suffix_len(&ctx.devices, flat_iter(&groups)));
     let suffix_threshold = suffix_threshold(&ctx.devices, flat_iter(&groups));
-    let pre_filter =
-        |g: &FileGroup<FileInfo>| g.file_len >= suffix_threshold && g.unique_count() > 1;
+    let pre_filter = |g: &FileGroup<FileInfo>| {
+        g.file_len > prefix_len && g.file_len >= suffix_threshold && g.unique_count() > 1
+    };
     let file_count = unique_file_count(groups.iter().filter(|g| pre_filter(g)));
     let progress = ctx.log.progress_bar(
         &ctx.phases.format(Phase::GroupBySuffix),
@@ -1123,7 +1154,7 @@ fn group_by_contents(
     let mut groups = groups;
     sort_files_by_id(&mut groups);
 
-    let pre_filter = |g: &FileGroup<FileInfo>| g.unique_count() > 1 && g.file_len >= min_file_len;
+    let pre_filter = |g: &FileGroup<FileInfo>| g.unique_count() > 1 && g.file_len > min_file_len;
     let bytes_to_scan = unique_file_size(groups.iter().filter(|g| pre_filter(g)));
     let progress = &ctx.log.progress_bar(
         &ctx.phases.format(Phase::GroupByContents),
@@ -1241,7 +1272,7 @@ pub fn group_files(config: &GroupConfig, log: &dyn Log) -> Result<Vec<FileGroup<
                 .max_prefix_size
                 .unwrap_or_else(|| prefix_len(&ctx.devices, flat_iter(&size_groups_pruned)));
             let prefix_groups = group_by_prefix(&ctx, prefix_len, size_groups_pruned);
-            let suffix_groups = group_by_suffix(&ctx, prefix_groups);
+            let suffix_groups = group_by_suffix(&ctx, prefix_len, prefix_groups);
             if !ctx.config.skip_content_hash {
                 group_by_contents(&ctx, prefix_len, suffix_groups)
             } else {

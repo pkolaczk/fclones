@@ -1,6 +1,6 @@
 //! Memory-efficient file path representation.
 
-use std::ffi::{CStr, CString, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fmt;
 use std::hash::Hash;
 use std::path::{Component, PathBuf};
@@ -15,7 +15,7 @@ use stfu8::DecodeError;
 
 use crate::arg;
 use crate::arg::{from_stfu8, to_stfu8};
-use crate::path::string::{c_to_os_str, os_to_c_str};
+use crate::path::string::{c_as_os_str, c_to_os_str, os_to_c_str};
 
 #[cfg(unix)]
 pub const PATH_ESCAPE_CHAR: &str = "\\";
@@ -104,6 +104,11 @@ impl Path {
         result
     }
 
+    /// Appends a single file or directory name component directly to `self`.
+    pub(crate) fn join_name(self: &Arc<Path>, name: &OsStr) -> Path {
+        self.push(os_to_c_str(name))
+    }
+
     /// If `path` is relative, works the same as [`join`](Path::join).
     /// If `path` is absolute, ignores `self` and returns `path`.
     pub fn resolve<P: AsRef<Path>>(self: &Arc<Path>, path: P) -> Path {
@@ -188,8 +193,22 @@ impl Path {
     /// Converts this path to a standard library path buffer.
     /// We need this to be able to use this path with other standard library I/O functions.
     pub fn to_path_buf(&self) -> PathBuf {
-        let mut result = PathBuf::from(OsString::with_capacity(self.capacity()));
-        self.for_each_component(|c| result.push(c_to_os_str(c)));
+        let mut parts: SmallVec<[&CStr; 16]> = SmallVec::new();
+        let mut cur = self;
+        let mut cap = 0;
+        loop {
+            let c = cur.component.as_c_str();
+            cap += c.to_bytes().len() + 1;
+            parts.push(c);
+            match &cur.parent {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        let mut result = PathBuf::from(OsString::with_capacity(cap));
+        for c in parts.into_iter().rev() {
+            result.push(c_as_os_str(c));
+        }
         result
     }
 
@@ -275,13 +294,6 @@ impl Path {
     fn for_each_component_ref<F: FnMut(&CStr)>(&self, f: &mut F) {
         self.parent.iter().for_each(|p| p.for_each_component_ref(f));
         (f)(self.component.as_c_str())
-    }
-
-    /// Estimates size of this path in bytes
-    fn capacity(&self) -> usize {
-        let mut result: usize = 0;
-        self.for_each_component(|c| result += c.to_bytes().len() + 1);
-        result
     }
 
     /// Builds a path from individual string components.
@@ -382,20 +394,24 @@ mod string {
     use std::ffi::{CStr, CString, OsStr, OsString};
 
     #[cfg(unix)]
-    pub fn c_to_os_str(str: &CStr) -> OsString {
+    pub fn c_as_os_str(str: &CStr) -> &OsStr {
         use std::os::unix::ffi::OsStrExt;
-        OsStr::from_bytes(str.to_bytes()).to_os_string()
+        OsStr::from_bytes(str.to_bytes())
+    }
+
+    #[cfg(windows)]
+    pub fn c_as_os_str(str: &CStr) -> &OsStr {
+        OsStr::new(str.to_str().unwrap())
+    }
+
+    pub fn c_to_os_str(str: &CStr) -> OsString {
+        c_as_os_str(str).to_os_string()
     }
 
     #[cfg(unix)]
     pub fn os_to_c_str(str: &OsStr) -> CString {
         use std::os::unix::ffi::OsStrExt;
         CString::new(str.as_bytes()).unwrap()
-    }
-
-    #[cfg(windows)]
-    pub fn c_to_os_str(str: &CStr) -> OsString {
-        OsString::from(str.to_str().unwrap())
     }
 
     #[cfg(windows)]

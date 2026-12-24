@@ -10,7 +10,7 @@ use std::ops::{Add, AddAssign, BitXor, Deref, Mul, Sub, SubAssign};
 use std::{fs, io};
 
 use byte_unit::Byte;
-use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use byteorder::{LittleEndian, ReadBytesExt};
 use bytesize::ByteSize;
 use hex::FromHexError;
 use itertools::{EitherOrBoth, Itertools};
@@ -18,6 +18,7 @@ use rayon::iter::{IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelI
 use serde::*;
 use smallvec::alloc::fmt::Formatter;
 use smallvec::alloc::str::FromStr;
+use smallvec::SmallVec;
 
 use crate::device::DiskDevices;
 use crate::group::FileGroup;
@@ -439,12 +440,12 @@ pub(crate) fn get_physical_file_location(path: &Path) -> io::Result<Option<u64>>
 }
 
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct FileHash(Box<[u8]>);
+pub struct FileHash(SmallVec<[u8; 32]>);
 
 impl FileHash {
     pub fn u128_prefix(&self) -> u128 {
         self.0
-            .as_ref()
+            .as_slice()
             .read_u128::<LittleEndian>()
             .expect("Hash must be at least 128-bit long")
     }
@@ -452,21 +453,19 @@ impl FileHash {
 
 impl Display for FileHash {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.pad(hex::encode(&self.0).as_str())
+        f.pad(hex::encode(self.0.as_slice()).as_str())
     }
 }
 
 impl From<&[u8]> for FileHash {
     fn from(bytes: &[u8]) -> Self {
-        FileHash(bytes.into())
+        FileHash(SmallVec::from_slice(bytes))
     }
 }
 
 impl From<u128> for FileHash {
     fn from(hash: u128) -> Self {
-        let mut bytes: Vec<u8> = vec![];
-        bytes.write_u128::<LittleEndian>(hash).unwrap();
-        FileHash(bytes.into_boxed_slice())
+        FileHash(SmallVec::from_slice(&hash.to_le_bytes()))
     }
 }
 
@@ -474,7 +473,7 @@ impl FromStr for FileHash {
     type Err = FromHexError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(FileHash(hex::decode(s)?.into_boxed_slice()))
+        Ok(FileHash(SmallVec::from_vec(hex::decode(s)?)))
     }
 }
 
@@ -482,17 +481,15 @@ impl BitXor for FileHash {
     type Output = Self;
 
     fn bitxor(self, rhs: Self) -> Self::Output {
-        FileHash(
-            self.0
-                .iter()
-                .zip_longest(rhs.0.as_ref())
-                .map(|r| match r {
-                    EitherOrBoth::Both(a, b) => a ^ b,
-                    _ => 0,
-                })
-                .collect_vec()
-                .into_boxed_slice(),
-        )
+        let len = self.0.len().max(rhs.0.len());
+        let mut out = SmallVec::with_capacity(len);
+        for r in self.0.iter().zip_longest(rhs.0.iter()) {
+            out.push(match r {
+                EitherOrBoth::Both(a, b) => a ^ b,
+                _ => 0,
+            });
+        }
+        FileHash(out)
     }
 }
 

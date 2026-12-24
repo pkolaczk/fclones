@@ -2,6 +2,8 @@ use core::cmp;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::ops::Index;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
 
 use itertools::Itertools;
 use lazy_init::Lazy;
@@ -52,6 +54,8 @@ pub struct DiskDevice {
     pub disk_kind: DiskKind,
     pub file_system: String,
     pub parallelism: Parallelism,
+    #[cfg(target_os = "linux")]
+    pub(crate) fiemap_unsupported: AtomicBool,
     seq_thread_pool: Lazy<ThreadPool>,
     rand_thread_pool: Lazy<ThreadPool>,
 }
@@ -70,6 +74,8 @@ impl DiskDevice {
             disk_kind,
             file_system,
             parallelism,
+            #[cfg(target_os = "linux")]
+            fiemap_unsupported: AtomicBool::new(false),
             seq_thread_pool: Lazy::new(),
             rand_thread_pool: Lazy::new(),
         }
