@@ -396,14 +396,16 @@ fn unescape_mount_field(s: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 3 < bytes.len() {
             let (d0, d1, d2) = (bytes[i + 1], bytes[i + 2], bytes[i + 3]);
-            if (b'0'..=b'7').contains(&d0)
+            if (b'0'..=b'3').contains(&d0)
                 && (b'0'..=b'7').contains(&d1)
                 && (b'0'..=b'7').contains(&d2)
             {
                 let val = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
-                out.push(val);
-                i += 4;
-                continue;
+                if val != 0 {
+                    out.push(val);
+                    i += 4;
+                    continue;
+                }
             }
         }
         out.push(bytes[i]);
@@ -419,6 +421,7 @@ fn is_virtual_or_autofs(fs_type: &str) -> bool {
         fs_type,
         "autofs"
             | "autofs4"
+            | "rootfs"
             | "proc"
             | "sysfs"
             | "devtmpfs"
@@ -442,10 +445,12 @@ fn is_virtual_or_autofs(fs_type: &str) -> bool {
 }
 
 /// Parses Linux `/proc/self/mounts` contents without calling `statvfs(2)`.
+/// Later entries override earlier entries for the same mount point (topmost mount wins).
 #[cfg(any(target_os = "linux", test))]
 fn parse_proc_mounts(content: &str) -> Vec<(OsString, Path, String)> {
     let mut mounts = Vec::new();
-    for line in content.lines() {
+    let mut seen_mount_points = std::collections::HashSet::new();
+    for line in content.lines().rev() {
         let mut fields = line.split_whitespace();
         let (device, mount_point, fs_type) = match (fields.next(), fields.next(), fields.next()) {
             (Some(d), Some(m), Some(f)) => (d, m, f),
@@ -454,10 +459,14 @@ fn parse_proc_mounts(content: &str) -> Vec<(OsString, Path, String)> {
         if is_virtual_or_autofs(fs_type) {
             continue;
         }
-        let dev = OsString::from(unescape_mount_field(device));
         let mp = Path::from(unescape_mount_field(mount_point));
+        if !seen_mount_points.insert(mp.clone()) {
+            continue;
+        }
+        let dev = OsString::from(unescape_mount_field(device));
         mounts.push((dev, mp, fs_type.to_string()));
     }
+    mounts.reverse();
     mounts
 }
 
@@ -474,6 +483,36 @@ mod test {
         assert_eq!(unescape_mount_field("a\\011b\\012c"), "a\tb\nc");
         assert_eq!(unescape_mount_field("a\\134b"), "a\\b");
         assert_eq!(unescape_mount_field("/dev/nvme0n1p2"), "/dev/nvme0n1p2");
+        assert_eq!(unescape_mount_field("/mnt/\\400bad"), "/mnt/\\400bad");
+        assert_eq!(unescape_mount_field("/mnt/\\000nul"), "/mnt/\\000nul");
+        let _ = Path::from(unescape_mount_field("/mnt/\\400bad"));
+        let _ = Path::from(unescape_mount_field("/mnt/\\000nul"));
+    }
+
+    #[test]
+    fn test_parse_proc_mounts_topmost_overmount_wins_and_skips_rootfs() {
+        let sample = "\
+rootfs / rootfs rw 0 0
+/dev/nvme0n1p1 / ext4 rw,relatime 0 0
+/dev/sda1 /mnt/data ext4 rw,relatime 0 0
+/dev/nvme0n1p2 /mnt/data btrfs rw,relatime 0 0
+";
+        let mounts = parse_proc_mounts(sample);
+        assert_eq!(
+            mounts,
+            vec![
+                (
+                    OsString::from("/dev/nvme0n1p1"),
+                    Path::from("/"),
+                    String::from("ext4")
+                ),
+                (
+                    OsString::from("/dev/nvme0n1p2"),
+                    Path::from("/mnt/data"),
+                    String::from("btrfs")
+                ),
+            ]
+        );
     }
 
     #[test]
