@@ -408,13 +408,20 @@ where
                     "Unexpected end of file.",
                 ));
             }
-            if !path_str.starts_with("    ") || path_str.trim().is_empty() {
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    format!("Path expected: {path_str}"),
-                ));
-            }
-            let path = Path::from_escaped_string(path_str.trim()).map_err(|e| {
+            let stripped = path_str
+                .strip_prefix("    ")
+                .map(|s| s.strip_suffix('\n').unwrap_or(s))
+                .map(|s| s.strip_suffix('\r').unwrap_or(s));
+            let path_content = match stripped {
+                Some(s) if !s.is_empty() => s,
+                _ => {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        format!("Path expected: {path_str}"),
+                    ));
+                }
+            };
+            let path = Path::from_escaped_string(path_content).map_err(|e| {
                 Error::new(
                     ErrorKind::InvalidData,
                     format!("Invalid path {path_str}: {e}"),
@@ -765,6 +772,21 @@ mod test {
                 files: vec![Path::from("c\u{7f}"), Path::from("😀/😋")],
             },
         ];
+
+        roundtrip_groups_text(&header, groups);
+    }
+
+    #[test]
+    fn test_text_report_reader_preserves_trailing_whitespace() {
+        let header = dummy_report_header();
+        let groups = vec![FileGroup {
+            file_len: FileLen(42),
+            file_hash: FileHash::from(0x00112233445566778899aabbccddeeff),
+            files: vec![
+                Path::from("/dir/trailing_space "),
+                Path::from("/dir/trailing_em_space\u{2003}"),
+            ],
+        }];
 
         roundtrip_groups_text(&header, groups);
     }
