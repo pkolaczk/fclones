@@ -1037,7 +1037,7 @@ fn group_by_prefix(
         FileAccess::Random,
         |(fi, _)| {
             progress.inc(1);
-            let prefix_len = if fi.len <= prefix_len {
+            let prefix_len = if ctx.config.max_prefix_size.is_some() || fi.len <= prefix_len {
                 prefix_len
             } else {
                 ctx.devices[fi.get_device_index()].min_prefix_len()
@@ -1100,7 +1100,8 @@ fn group_by_suffix(
         FileAccess::Random,
         |(fi, old_hash)| {
             progress.inc(1);
-            let chunk = FileChunk::new(&fi.path, fi.len.as_pos() - suffix_len, suffix_len);
+            let chunk_len = min(suffix_len, fi.len);
+            let chunk = FileChunk::new(&fi.path, fi.len.as_pos() - chunk_len, chunk_len);
             ctx.hasher
                 .hash_file_or_log_err(&chunk, |_| {})
                 .map(|new_hash| old_hash ^ new_hash)
@@ -1726,6 +1727,54 @@ mod test {
             assert_eq!(results.len(), 2);
             assert_eq!(results[0].files.len(), 1);
             assert_eq!(results[1].files.len(), 1);
+        });
+    }
+
+    #[test]
+    fn large_max_suffix_size_exceeding_file_len() {
+        with_dir("main/large_max_suffix_size_exceeding_file_len", |root| {
+            let file1 = root.join("file1");
+            let file2 = root.join("file2");
+            let file3 = root.join("file3");
+            let body = vec![0xABu8; 100 * 1024 - 4];
+            write_test_file(&file1, &body, b"", b"same");
+            write_test_file(&file2, &body, b"", b"same");
+            write_test_file(&file3, &body, b"", b"diff");
+
+            let log = test_log();
+            let config = GroupConfig {
+                paths: vec![file1.into(), file2.into(), file3.into()],
+                max_suffix_size: Some(FileLen(512 * 1024)),
+                skip_content_hash: true,
+                ..GroupConfig::default()
+            };
+
+            let results = group_files(&config, &log).unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].files.len(), 2);
+        });
+    }
+
+    #[test]
+    fn max_prefix_size_respected_for_larger_files() {
+        with_dir("main/max_prefix_size_respected_for_larger_files", |root| {
+            let file1 = root.join("file1");
+            let file2 = root.join("file2");
+            let head = vec![0u8; 8192];
+            let tail = vec![2u8; 128 * 1024 - 8192 - 1];
+            write_test_file(&file1, &head, b"A", &tail);
+            write_test_file(&file2, &head, b"B", &tail);
+
+            let log = test_log();
+            let config = GroupConfig {
+                paths: vec![file1.into(), file2.into()],
+                max_prefix_size: Some(FileLen(16 * 1024)),
+                skip_content_hash: true,
+                ..GroupConfig::default()
+            };
+
+            let results = group_files(&config, &log).unwrap();
+            assert!(results.is_empty());
         });
     }
 
