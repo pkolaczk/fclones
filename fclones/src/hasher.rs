@@ -206,8 +206,8 @@ impl StreamHasher for Sha3_512 {
 const DEFAULT_BUF_LEN: usize = 64 * 1024;
 const SEQ_READ_THRESHOLD: u64 = 256 * 1024;
 const LARGE_SEQ_BUF_LEN: usize = 2 * 1024 * 1024;
-#[cfg(target_os = "macos")]
-const MACOS_NOCACHE_THRESHOLD: u64 = 4 * 1024 * 1024;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const LARGE_FILE_CACHE_THRESHOLD: u64 = 4 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const LINUX_EVICT_WINDOW: u64 = 16 * 1024 * 1024;
 #[cfg(target_os = "linux")]
@@ -518,7 +518,7 @@ fn configure_readahead(file: &File, offset: FilePos, len: FileLen, access: FileA
                 FileAccess::Random => {
                     libc::fcntl(fd, libc::F_RDAHEAD, 0 as libc::c_int);
                 }
-                FileAccess::Sequential if len.0 >= MACOS_NOCACHE_THRESHOLD => {
+                FileAccess::Sequential if len.0 >= LARGE_FILE_CACHE_THRESHOLD => {
                     libc::fcntl(fd, libc::F_NOCACHE, 1 as libc::c_int);
                 }
                 FileAccess::Sequential => {
@@ -689,7 +689,7 @@ fn file_hash<H: StreamHasher>(
     };
     let mut file = open(chunk.path, chunk.pos, chunk.len, access)?;
     #[cfg(target_os = "linux")]
-    let hash = if chunk.len.0 > LINUX_SKIPPED_PREFIX_LEN {
+    let hash = if chunk.len.0 >= LARGE_FILE_CACHE_THRESHOLD {
         let mut reader = EvictingReader::new(&mut file, chunk.pos);
         let hash = stream_hash::<H>(&mut reader, chunk.len, buf_len, progress)?.1;
         reader.finish();
