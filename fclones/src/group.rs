@@ -1245,7 +1245,18 @@ pub fn group_files(config: &GroupConfig, log: &dyn Log) -> Result<Vec<FileGroup<
             if !ctx.config.skip_content_hash {
                 group_by_contents(&ctx, prefix_len, suffix_groups)
             } else {
-                suffix_groups
+                let groups: Vec<_> = suffix_groups
+                    .into_iter()
+                    .filter(|g| g.matches_strictly(&ctx.group_filter))
+                    .collect();
+                let stats = stage_stats(&groups, &ctx.group_filter);
+                ctx.log.info(format!(
+                    "Found {} ({}) {} files",
+                    stats.0,
+                    stats.1,
+                    ctx.config.search_type()
+                ));
+                groups
             }
         }
     };
@@ -1939,6 +1950,68 @@ mod test {
             let results = group_files(&config, &log).unwrap();
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].files[0].path, file3);
+        });
+    }
+
+    #[test]
+    fn unique_files_with_skip_content_hash() {
+        with_dir("main/unique_files_with_skip_content_hash", |root| {
+            let file1 = root.join("file1");
+            let file2 = root.join("file2");
+            let file3 = root.join("file3");
+            write_test_file(&file1, b"duplicate", b"", b"");
+            write_test_file(&file2, b"duplicate", b"", b"");
+            write_test_file(&file3, b"unique", b"", b"");
+
+            let file3 = Path::from(file3);
+
+            let log = test_log();
+            let config = GroupConfig {
+                unique: true,
+                skip_content_hash: true,
+                paths: vec![file1.into(), file2.into(), file3.clone()],
+                ..GroupConfig::default()
+            };
+            let results = group_files(&config, &log).unwrap();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].files.len(), 1);
+            assert_eq!(results[0].files[0].path, file3);
+        });
+    }
+
+    #[test]
+    fn rf_under_with_skip_content_hash() {
+        with_dir("main/rf_under_with_skip_content_hash", |root| {
+            let dup3_a = root.join("dup3_a");
+            let dup3_b = root.join("dup3_b");
+            let dup3_c = root.join("dup3_c");
+            let dup2_a = root.join("dup2_a");
+            let dup2_b = root.join("dup2_b");
+            let uniq = root.join("uniq");
+            write_test_file(&dup3_a, b"three", b"", b"");
+            write_test_file(&dup3_b, b"three", b"", b"");
+            write_test_file(&dup3_c, b"three", b"", b"");
+            write_test_file(&dup2_a, b"two!", b"", b"");
+            write_test_file(&dup2_b, b"two!", b"", b"");
+            write_test_file(&uniq, b"one", b"", b"");
+
+            let log = test_log();
+            let config = GroupConfig {
+                rf_under: Some(3),
+                skip_content_hash: true,
+                paths: vec![
+                    dup3_a.into(),
+                    dup3_b.into(),
+                    dup3_c.into(),
+                    dup2_a.into(),
+                    dup2_b.into(),
+                    uniq.into(),
+                ],
+                ..GroupConfig::default()
+            };
+            let results = group_files(&config, &log).unwrap();
+            assert_eq!(results.len(), 2);
+            assert!(results.iter().all(|g| g.files.len() < 3));
         });
     }
 
