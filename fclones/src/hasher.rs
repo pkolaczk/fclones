@@ -203,6 +203,16 @@ impl StreamHasher for Sha3_512 {
     }
 }
 
+const DEFAULT_BUF_LEN: usize = 64 * 1024;
+const SEQ_READ_THRESHOLD: u64 = 256 * 1024;
+const LARGE_SEQ_BUF_LEN: usize = 2 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const MACOS_NOCACHE_THRESHOLD: u64 = 4 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const LINUX_EVICT_WINDOW: u64 = 16 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const LINUX_SKIPPED_PREFIX_LEN: u64 = 256 * 1024;
+
 /// Hashes file contents
 pub struct FileHasher<'a> {
     pub(crate) algorithm: HashFn,
@@ -217,7 +227,7 @@ impl FileHasher<'_> {
     pub fn new(algorithm: HashFn, transform: Option<Transform>, log: &dyn Log) -> FileHasher<'_> {
         FileHasher {
             algorithm,
-            buf_len: 65536,
+            buf_len: DEFAULT_BUF_LEN,
             cache: None,
             transform,
             log,
@@ -234,11 +244,19 @@ impl FileHasher<'_> {
         let cache = HashCache::open_default(transform_command_str, algorithm)?;
         Ok(FileHasher {
             algorithm,
-            buf_len: 65536,
+            buf_len: DEFAULT_BUF_LEN,
             cache: Some(cache),
             transform,
             log,
         })
+    }
+
+    fn buf_len_for(&self, chunk_len: FileLen) -> usize {
+        if chunk_len.0 >= SEQ_READ_THRESHOLD {
+            min(chunk_len.0, max(self.buf_len, LARGE_SEQ_BUF_LEN) as u64) as usize
+        } else {
+            self.buf_len
+        }
     }
 
     /// Computes the file hash or logs an error and returns none if failed.
@@ -260,20 +278,21 @@ impl FileHasher<'_> {
             progress(chunk.len.0 as usize);
             return Ok(hash);
         }
+        let buf_len = self.buf_len_for(chunk.len);
         let hash = match self.algorithm {
-            HashFn::Metro => file_hash::<MetroHash128>(chunk, self.buf_len, progress),
+            HashFn::Metro => file_hash::<MetroHash128>(chunk, buf_len, progress),
             #[cfg(feature = "xxhash")]
-            HashFn::Xxhash => file_hash::<Xxh3>(chunk, self.buf_len, progress),
+            HashFn::Xxhash => file_hash::<Xxh3>(chunk, buf_len, progress),
             #[cfg(feature = "blake3")]
-            HashFn::Blake3 => file_hash::<blake3::Hasher>(chunk, self.buf_len, progress),
+            HashFn::Blake3 => file_hash::<blake3::Hasher>(chunk, buf_len, progress),
             #[cfg(feature = "sha2")]
-            HashFn::Sha256 => file_hash::<Sha256>(chunk, self.buf_len, progress),
+            HashFn::Sha256 => file_hash::<Sha256>(chunk, buf_len, progress),
             #[cfg(feature = "sha2")]
-            HashFn::Sha512 => file_hash::<Sha512>(chunk, self.buf_len, progress),
+            HashFn::Sha512 => file_hash::<Sha512>(chunk, buf_len, progress),
             #[cfg(feature = "sha3")]
-            HashFn::Sha3_256 => file_hash::<Sha3_256>(chunk, self.buf_len, progress),
+            HashFn::Sha3_256 => file_hash::<Sha3_256>(chunk, buf_len, progress),
             #[cfg(feature = "sha3")]
-            HashFn::Sha3_512 => file_hash::<Sha3_512>(chunk, self.buf_len, progress),
+            HashFn::Sha3_512 => file_hash::<Sha3_512>(chunk, buf_len, progress),
         }?;
         self.store_hash(key, metadata, chunk.len, hash.clone());
         Ok(hash)
@@ -490,44 +509,80 @@ fn configure_readahead(file: &File, offset: FilePos, len: FileLen, access: FileA
             FileAccess::Sequential => advise(PosixFadviseAdvice::POSIX_FADV_SEQUENTIAL),
         };
     }
-}
-
-/// Tells the system to remove given file fragment from the page cache.
-/// On non-Unix systems, does nothing.
-#[allow(unused)]
-fn evict_page_cache(file: &File, offset: FilePos, len: FileLen) {
-    #[cfg(target_os = "linux")]
+    #[cfg(target_os = "macos")]
     {
-        use nix::fcntl::*;
-        fadvise(file, offset, len, PosixFadviseAdvice::POSIX_FADV_DONTNEED);
+        use std::os::unix::io::AsRawFd;
+        let fd = file.as_raw_fd();
+        unsafe {
+            match access {
+                FileAccess::Random => {
+                    libc::fcntl(fd, libc::F_RDAHEAD, 0 as libc::c_int);
+                }
+                FileAccess::Sequential if len.0 >= MACOS_NOCACHE_THRESHOLD => {
+                    libc::fcntl(fd, libc::F_NOCACHE, 1 as libc::c_int);
+                }
+                FileAccess::Sequential => {
+                    libc::fcntl(fd, libc::F_RDAHEAD, 1 as libc::c_int);
+                }
+            }
+        }
     }
 }
 
-/// Evicts the middle of the file from cache if the system is low on free memory.
-/// The purpose of this method is to be nice to the data cached by other processes.
-/// This program is likely to be used only once, so there is little value in keeping its
-/// data cached for further use.
-#[allow(unused)]
-fn evict_page_cache_if_low_mem(file: &mut File, len: FileLen) {
-    #[cfg(target_os = "linux")]
-    {
-        use sysinfo::{System, SystemExt};
+/// Tells the system to remove given file fragment from the page cache.
+#[cfg(target_os = "linux")]
+fn evict_page_cache(file: &File, offset: FilePos, len: FileLen) {
+    use nix::fcntl::*;
+    fadvise(file, offset, len, PosixFadviseAdvice::POSIX_FADV_DONTNEED);
+}
 
-        let skipped_prefix_len = FileLen(256 * 1024);
-        if len > skipped_prefix_len {
-            let mut system = System::new();
-            system.refresh_memory();
-            let free_mem = system.free_memory();
-            let total_mem = system.total_memory();
-            let free_ratio = free_mem as f32 / total_mem as f32;
-            if free_ratio < 0.05 {
+/// Wraps a `File` and incrementally evicts read data from the Linux page cache
+/// in windows of `LINUX_EVICT_WINDOW` bytes so large concurrent scans do not
+/// fill RAM before a file finishes.
+#[cfg(target_os = "linux")]
+struct EvictingReader<'a> {
+    file: &'a mut File,
+    pos: u64,
+    evicted_until: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> EvictingReader<'a> {
+    fn new(file: &'a mut File, start_pos: FilePos) -> Self {
+        Self {
+            file,
+            pos: start_pos.0,
+            evicted_until: start_pos.0.saturating_add(LINUX_SKIPPED_PREFIX_LEN),
+        }
+    }
+
+    fn finish(self) {
+        if self.pos > self.evicted_until {
+            evict_page_cache(
+                self.file,
+                FilePos(self.evicted_until),
+                FileLen(self.pos - self.evicted_until),
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Read for EvictingReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        if n > 0 {
+            self.pos += n as u64;
+            if self.pos >= self.evicted_until.saturating_add(LINUX_EVICT_WINDOW) {
                 evict_page_cache(
-                    file,
-                    FilePos::zero() + skipped_prefix_len,
-                    len - skipped_prefix_len,
+                    self.file,
+                    FilePos(self.evicted_until),
+                    FileLen(self.pos - self.evicted_until),
                 );
+                self.evicted_until = self.pos;
             }
         }
+        Ok(n)
     }
 }
 
@@ -633,8 +688,17 @@ fn file_hash<H: StreamHasher>(
         FileAccess::Sequential
     };
     let mut file = open(chunk.path, chunk.pos, chunk.len, access)?;
+    #[cfg(target_os = "linux")]
+    let hash = if chunk.len.0 > LINUX_SKIPPED_PREFIX_LEN {
+        let mut reader = EvictingReader::new(&mut file, chunk.pos);
+        let hash = stream_hash::<H>(&mut reader, chunk.len, buf_len, progress)?.1;
+        reader.finish();
+        hash
+    } else {
+        stream_hash::<H>(&mut file, chunk.len, buf_len, progress)?.1
+    };
+    #[cfg(not(target_os = "linux"))]
     let hash = stream_hash::<H>(&mut file, chunk.len, buf_len, progress)?.1;
-    evict_page_cache_if_low_mem(&mut file, chunk.len);
     Ok(hash)
 }
 
@@ -645,8 +709,49 @@ mod test {
     use tempfile::NamedTempFile;
 
     use crate::file::{FileChunk, FileLen, FilePos};
-    use crate::hasher::{file_hash, StreamHasher};
+    use crate::hasher::{
+        file_hash, FileHasher, HashFn, StreamHasher, DEFAULT_BUF_LEN, LARGE_SEQ_BUF_LEN,
+    };
+    use crate::log::StdLog;
     use crate::path::Path;
+
+    #[test]
+    fn test_buf_len_for_scales_with_chunk_size() {
+        let log = StdLog::new();
+        let hasher = FileHasher::new(HashFn::Metro, None, &log);
+        assert_eq!(hasher.buf_len_for(FileLen(4 * 1024)), DEFAULT_BUF_LEN);
+        assert_eq!(hasher.buf_len_for(FileLen(255 * 1024)), DEFAULT_BUF_LEN);
+        assert_eq!(hasher.buf_len_for(FileLen(512 * 1024)), 512 * 1024);
+        assert_eq!(
+            hasher.buf_len_for(FileLen(500 * 1024 * 1024)),
+            LARGE_SEQ_BUF_LEN
+        );
+    }
+
+    #[test]
+    fn test_hash_large_file_with_nocache_threshold() {
+        let mut file1 = NamedTempFile::new().unwrap();
+        let mut file2 = NamedTempFile::new().unwrap();
+        let block = vec![0xA5u8; 64 * 1024];
+        for _ in 0..80 {
+            file1.write_all(&block).unwrap();
+            file2.write_all(&block).unwrap();
+        }
+        file1.flush().unwrap();
+        file2.flush().unwrap();
+
+        let path1 = Path::from(&file1);
+        let path2 = Path::from(&file2);
+        let len = FileLen(5 * 1024 * 1024);
+        let chunk1 = FileChunk::new(&path1, FilePos(0), len);
+        let chunk2 = FileChunk::new(&path2, FilePos(0), len);
+
+        let log = StdLog::new();
+        let hasher = FileHasher::new(HashFn::Metro, None, &log);
+        let hash1 = hasher.hash_file(&chunk1, |_| {}).unwrap();
+        let hash2 = file_hash::<MetroHash128>(&chunk2, DEFAULT_BUF_LEN, |_| {}).unwrap();
+        assert_eq!(hash1, hash2);
+    }
 
     fn test_file_hash<H: StreamHasher>() {
         let mut file1 = NamedTempFile::new().unwrap();
