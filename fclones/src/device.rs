@@ -6,7 +6,9 @@ use std::ops::Index;
 use itertools::Itertools;
 use lazy_init::Lazy;
 use rayon::{ThreadPool, ThreadPoolBuilder};
-use sysinfo::{DiskExt, DiskKind, System, SystemExt};
+use sysinfo::DiskKind;
+#[cfg(not(target_os = "linux"))]
+use sysinfo::{DiskExt, System, SystemExt};
 
 use crate::config::Parallelism;
 use crate::file::FileLen;
@@ -225,9 +227,37 @@ impl DiskDevices {
 
     /// Reads the list of partitions and disks from the system and builds the `DiskDevices`
     /// structure from that information.
+    #[cfg(target_os = "linux")]
+    fn linux_disk_kind(dev: &OsStr) -> DiskKind {
+        let dev_str = dev.to_string_lossy();
+        if !dev_str.starts_with("/dev/") {
+            return DiskKind::Unknown(-1);
+        }
+        let resolved = std::fs::canonicalize(dev).unwrap_or_else(|_| std::path::PathBuf::from(dev));
+        let name = match resolved.file_name() {
+            Some(n) => n,
+            None => return DiskKind::Unknown(-1),
+        };
+        let sys_block = std::path::Path::new("/sys/class/block").join(name);
+        let rotational =
+            std::fs::read_to_string(sys_block.join("queue/rotational")).or_else(|_| {
+                let canonical = std::fs::canonicalize(&sys_block)?;
+                match canonical.parent() {
+                    Some(parent) => std::fs::read_to_string(parent.join("queue/rotational")),
+                    None => Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "no parent block device",
+                    )),
+                }
+            });
+        match rotational.as_deref().map(str::trim) {
+            Ok("0") => DiskKind::SSD,
+            Ok("1") => DiskKind::HDD,
+            _ => DiskKind::Unknown(-1),
+        }
+    }
+
     pub fn new(pool_sizes: &HashMap<OsString, Parallelism>) -> DiskDevices {
-        let mut sys = System::new();
-        sys.refresh_disks_list();
         let mut result = DiskDevices {
             devices: Vec::new(),
             mount_points: Vec::new(),
@@ -240,31 +270,51 @@ impl DiskDevices {
             String::from("unknown"),
             pool_sizes,
         );
-        for d in sys.disks() {
-            let device_name = Self::physical_device_name(d.name());
-            let index = result.add_device(
-                device_name,
-                d.kind(),
-                String::from_utf8_lossy(d.file_system()).to_string(),
-                pool_sizes,
-            );
 
-            // On macOS APFS disk users' data is mounted in '/System/Volumes/Data'
-            // but fused transparently and presented as part of the root filesystem.
-            // It requires remapping Data volume path for this DiskDevice to '/'.
-            // https://www.swiftforensics.com/2019/10/macos-1015-volumes-firmlink-magic.html
-            // https://eclecticlight.co/2020/01/23/catalina-boot-volumes/
-            if cfg!(target_os = "macos")
-                && d.file_system() == b"apfs"
-                && d.mount_point().to_str() == Some("/System/Volumes/Data")
-            {
-                result.mount_points.push((Path::from("/"), index));
-            } else {
-                result
-                    .mount_points
-                    .push((Path::from(d.mount_point()), index));
-            };
+        // On Linux, read `/proc/self/mounts` directly instead of `sysinfo::refresh_disks_list()`,
+        // which calls `statvfs(2)` on every mount point and triggers autofs / systemd-automount
+        // handlers (hanging startup when targets are slow or unreachable).
+        #[cfg(target_os = "linux")]
+        if let Ok(content) = std::fs::read_to_string("/proc/self/mounts") {
+            for (dev, mount_point, fs_type) in parse_proc_mounts(&content) {
+                let device_name = Self::physical_device_name(&dev);
+                let disk_kind = Self::linux_disk_kind(&dev);
+                let index = result.add_device(device_name, disk_kind, fs_type, pool_sizes);
+                result.mount_points.push((mount_point, index));
+            }
         }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut sys = System::new();
+            sys.refresh_disks_list();
+            for d in sys.disks() {
+                let device_name = Self::physical_device_name(d.name());
+                let index = result.add_device(
+                    device_name,
+                    d.kind(),
+                    String::from_utf8_lossy(d.file_system()).to_string(),
+                    pool_sizes,
+                );
+
+                // On macOS APFS disk users' data is mounted in '/System/Volumes/Data'
+                // but fused transparently and presented as part of the root filesystem.
+                // It requires remapping Data volume path for this DiskDevice to '/'.
+                // https://www.swiftforensics.com/2019/10/macos-1015-volumes-firmlink-magic.html
+                // https://eclecticlight.co/2020/01/23/catalina-boot-volumes/
+                if cfg!(target_os = "macos")
+                    && d.file_system() == b"apfs"
+                    && d.mount_point().to_str() == Some("/System/Volumes/Data")
+                {
+                    result.mount_points.push((Path::from("/"), index));
+                } else {
+                    result
+                        .mount_points
+                        .push((Path::from(d.mount_point()), index));
+                };
+            }
+        }
+
         result
             .mount_points
             .sort_by_key(|(p, _)| cmp::Reverse(p.component_count()));
@@ -337,9 +387,127 @@ impl Index<usize> for DiskDevices {
     }
 }
 
+/// Decodes octal escape sequences (e.g. `\040`, `\011`, `\134`) from Linux `/proc/self/mounts`.
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mount_field(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let (d0, d1, d2) = (bytes[i + 1], bytes[i + 2], bytes[i + 3]);
+            if (b'0'..=b'7').contains(&d0)
+                && (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+            {
+                let val = ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Returns true for autofs triggers and virtual/pseudo filesystems that should be skipped.
+#[cfg(any(target_os = "linux", test))]
+fn is_virtual_or_autofs(fs_type: &str) -> bool {
+    matches!(
+        fs_type,
+        "autofs"
+            | "autofs4"
+            | "proc"
+            | "sysfs"
+            | "devtmpfs"
+            | "devpts"
+            | "cgroup"
+            | "cgroup2"
+            | "pstore"
+            | "securityfs"
+            | "debugfs"
+            | "tracefs"
+            | "configfs"
+            | "fusectl"
+            | "mqueue"
+            | "hugetlbfs"
+            | "binfmt_misc"
+            | "bpf"
+            | "rpc_pipefs"
+            | "efivarfs"
+            | "nsfs"
+    )
+}
+
+/// Parses Linux `/proc/self/mounts` contents without calling `statvfs(2)`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_mounts(content: &str) -> Vec<(OsString, Path, String)> {
+    let mut mounts = Vec::new();
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        let (device, mount_point, fs_type) = match (fields.next(), fields.next(), fields.next()) {
+            (Some(d), Some(m), Some(f)) => (d, m, f),
+            _ => continue,
+        };
+        if is_virtual_or_autofs(fs_type) {
+            continue;
+        }
+        let dev = OsString::from(unescape_mount_field(device));
+        let mp = Path::from(unescape_mount_field(mount_point));
+        mounts.push((dev, mp, fs_type.to_string()));
+    }
+    mounts
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_unescape_mount_field() {
+        assert_eq!(
+            unescape_mount_field("/media/My\\040Drive"),
+            "/media/My Drive"
+        );
+        assert_eq!(unescape_mount_field("a\\011b\\012c"), "a\tb\nc");
+        assert_eq!(unescape_mount_field("a\\134b"), "a\\b");
+        assert_eq!(unescape_mount_field("/dev/nvme0n1p2"), "/dev/nvme0n1p2");
+    }
+
+    #[test]
+    fn test_parse_proc_mounts_skips_autofs_and_virtual() {
+        let sample = "\
+proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
+sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0
+systemd-1 /mnt/nas autofs rw,relatime,fd=52,pgrp=1,timeout=0,minproto=5,maxproto=5,direct 0 0
+/dev/nvme0n1p2 / ext4 rw,relatime 0 0
+/dev/sda1 /media/My\\040Drive exfat rw,nosuid,nodev,relatime 0 0
+nas:/export /mnt/active nfs4 rw,relatime 0 0
+";
+        let mounts = parse_proc_mounts(sample);
+        assert_eq!(
+            mounts,
+            vec![
+                (
+                    OsString::from("/dev/nvme0n1p2"),
+                    Path::from("/"),
+                    String::from("ext4")
+                ),
+                (
+                    OsString::from("/dev/sda1"),
+                    Path::from("/media/My Drive"),
+                    String::from("exfat")
+                ),
+                (
+                    OsString::from("nas:/export"),
+                    Path::from("/mnt/active"),
+                    String::from("nfs4")
+                ),
+            ]
+        );
+    }
 
     #[test]
     #[cfg_attr(not(target_os = "linux"), ignore)]
