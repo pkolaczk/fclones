@@ -16,11 +16,13 @@ impl Parallelism {
     pub fn default_for(disk_kind: DiskKind) -> Parallelism {
         let cpu_count = num_cpus::get();
         match disk_kind {
-            // SSDs typically benefit from a lot of parallelism.
-            // Some users will probably want to increase it even more.
+            // SSDs benefit from high parallelism for random small-file I/O.
+            // For sequential full-file reads, bandwidth saturates at low concurrency
+            // and excessive concurrent streams degrade throughput by thrashing queues
+            // and breaking OS read-ahead.
             DiskKind::SSD => Parallelism {
                 random: 4 * cpu_count,
-                sequential: 4 * cpu_count,
+                sequential: cmp::min(cpu_count, 4),
             },
             // Rotational drives can't serve multiple requests at once.
             // After introducing access ordering in fclones 0.9.0 it turns out
@@ -43,6 +45,31 @@ impl Parallelism {
                 sequential: 1,
             },
         }
+    }
+
+    /// Returns true for filesystems whose drivers serialize concurrent access or
+    /// incur heavy user-space IPC / lock contention under high parallelism.
+    fn is_serialized_fs(file_system: &str) -> bool {
+        let fs = file_system.to_ascii_lowercase();
+        matches!(
+            fs.as_str(),
+            "exfat" | "msdos" | "vfat" | "fat" | "fat16" | "fat32"
+        ) || fs.starts_with("fuse")
+            || fs.starts_with("osxfuse")
+            || fs.starts_with("macfuse")
+    }
+
+    pub fn default_for_fs(disk_kind: DiskKind, file_system: &str) -> Parallelism {
+        let mut p = Self::default_for(disk_kind);
+        if Self::is_serialized_fs(file_system) {
+            // Two sequential streams hide IPC/latency overhead and saturate SSD throughput
+            // on serialized/user-space filesystems (e.g. macOS FSKit exFAT) without causing
+            // high-concurrency contention. HDD and Unknown remain at 1.
+            // Random small-file reads (prefix/suffix) still benefit from concurrency up to 32.
+            p.sequential = cmp::min(p.sequential, 2);
+            p.random = cmp::min(p.random, 32);
+        }
+        p
     }
 }
 
@@ -154,6 +181,7 @@ impl DiskDevices {
     fn get_parallelism(
         name: &OsStr,
         disk_kind: DiskKind,
+        file_system: &str,
         pool_sizes: &HashMap<OsString, Parallelism>,
     ) -> Parallelism {
         let mut dev_key = OsString::new();
@@ -172,7 +200,7 @@ impl DiskDevices {
                     None => pool_sizes
                         .get(OsStr::new("default"))
                         .copied()
-                        .unwrap_or_else(|| Parallelism::default_for(disk_kind)),
+                        .unwrap_or_else(|| Parallelism::default_for_fs(disk_kind, file_system)),
                 }
             }
         }
@@ -191,7 +219,7 @@ impl DiskDevices {
             index
         } else {
             let index = self.devices.len();
-            let parallelism = Self::get_parallelism(&name, disk_kind, pool_sizes);
+            let parallelism = Self::get_parallelism(&name, disk_kind, &file_system, pool_sizes);
             self.devices.push(DiskDevice::new(
                 index,
                 name,
@@ -340,6 +368,86 @@ impl Index<usize> for DiskDevices {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn test_default_parallelism_ssd_bounds_sequential() {
+        let p = Parallelism::default_for(DiskKind::SSD);
+        assert!(p.sequential >= 1);
+        assert!(p.sequential <= 4);
+    }
+
+    #[test]
+    fn test_default_parallelism_serialized_fs() {
+        let ssd_default = Parallelism::default_for(DiskKind::SSD);
+        let expected_seq = cmp::min(num_cpus::get(), 2);
+        for fs in [
+            "exfat", "EXFAT", "msdos", "vfat", "fuseblk", "osxfuse", "macfuse",
+        ] {
+            let p = Parallelism::default_for_fs(DiskKind::SSD, fs);
+            assert_eq!(
+                p.sequential, expected_seq,
+                "expected sequential={expected_seq} for SSD on fs {fs}"
+            );
+            assert!(p.random <= 32, "expected bounded random for fs {fs}");
+            assert_eq!(
+                Parallelism::default_for_fs(DiskKind::HDD, fs).sequential,
+                1,
+                "expected sequential=1 for HDD on fs {fs}"
+            );
+            assert_eq!(
+                Parallelism::default_for_fs(DiskKind::Unknown(-1), fs).sequential,
+                1,
+                "expected sequential=1 for Unknown disk on fs {fs}"
+            );
+        }
+        for fs in ["apfs", "ext4"] {
+            let p = Parallelism::default_for_fs(DiskKind::SSD, fs);
+            assert_eq!(
+                p.sequential, ssd_default.sequential,
+                "expected SSD sequential default for fs {fs}"
+            );
+            assert_eq!(
+                p.random, ssd_default.random,
+                "expected SSD random default for fs {fs}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_get_parallelism_respects_user_override_on_exfat() {
+        let mut pool_sizes = HashMap::new();
+        pool_sizes.insert(
+            OsString::from("ssd"),
+            Parallelism {
+                random: 16,
+                sequential: 8,
+            },
+        );
+        let p = DiskDevices::get_parallelism(
+            OsStr::new("/dev/disk4"),
+            DiskKind::SSD,
+            "exfat",
+            &pool_sizes,
+        );
+        assert_eq!(p.random, 16);
+        assert_eq!(p.sequential, 8);
+
+        pool_sizes.insert(
+            OsString::from("dev:/dev/disk4"),
+            Parallelism {
+                random: 12,
+                sequential: 3,
+            },
+        );
+        let p = DiskDevices::get_parallelism(
+            OsStr::new("/dev/disk4"),
+            DiskKind::SSD,
+            "exfat",
+            &pool_sizes,
+        );
+        assert_eq!(p.random, 12);
+        assert_eq!(p.sequential, 3);
+    }
 
     #[test]
     #[cfg_attr(not(target_os = "linux"), ignore)]
