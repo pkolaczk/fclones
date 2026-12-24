@@ -1,6 +1,7 @@
 use std::default::Default;
 use std::env::current_dir;
-use std::fs::{read_link, symlink_metadata, DirEntry, FileType, ReadDir};
+use std::ffi::OsStr;
+use std::fs::{read_link, symlink_metadata, DirEntry, FileType};
 use std::sync::Arc;
 use std::{fs, io};
 
@@ -56,7 +57,7 @@ impl Entry {
     }
 
     pub fn from_dir_entry(base: &Arc<Path>, dir_entry: DirEntry) -> io::Result<Entry> {
-        let path = base.join(Path::from(dir_entry.file_name()));
+        let path = base.join_name(&dir_entry.file_name());
         dir_entry.file_type().map(|ft| Entry::new(ft, path))
     }
 }
@@ -73,6 +74,9 @@ impl IgnoreStack {
                 log.warn(format!("Error loading global gitignore rules: {err}"))
             }
         }
+        if gitignore.0.is_empty() {
+            return IgnoreStack::empty();
+        }
         IgnoreStack(Arc::new(vec![gitignore.0]))
     }
 
@@ -81,27 +85,60 @@ impl IgnoreStack {
         IgnoreStack(Arc::new(vec![]))
     }
 
-    /// If .gitignore file exists in given dir, creates a `Gitignore` struct for it
-    /// and returns the stack with the new `Gitignore` appended. Otherwise returns a cloned self.
-    pub fn push(&self, dir: &Path, log: Option<&dyn Log>) -> IgnoreStack {
-        let mut path = Arc::new(dir.clone()).resolve(Path::from(".gitignore"));
-        let mut path_buf = path.to_path_buf();
-        if !path_buf.is_file() {
-            path = Arc::new(dir.clone()).resolve(Path::from(".fdignore"));
-            path_buf = path.to_path_buf();
+    /// Checks already-read directory entries for `.gitignore` / `.fdignore`.
+    /// If one exists and is a non-empty regular file, returns a stack with it appended.
+    /// Otherwise returns a cloned self with zero filesystem syscalls.
+    pub fn push_from_entries(
+        &self,
+        dir: &Path,
+        entries: &[DirEntry],
+        log: Option<&dyn Log>,
+    ) -> IgnoreStack {
+        let mut has_gitignore = false;
+        let mut has_fdignore = false;
+        for entry in entries {
+            let name = entry.file_name();
+            if name == OsStr::new(".gitignore") {
+                has_gitignore = true;
+            } else if name == OsStr::new(".fdignore") {
+                has_fdignore = true;
+            }
+            if has_gitignore && has_fdignore {
+                break;
+            }
         }
-        if !path_buf.is_file() {
+        if !has_gitignore && !has_fdignore {
             return self.clone();
         }
+        let dir_buf = dir.to_path_buf();
+        let mut path_buf = None;
+        if has_gitignore {
+            let candidate = dir_buf.join(".gitignore");
+            if candidate.is_file() {
+                path_buf = Some(candidate);
+            }
+        }
+        if path_buf.is_none() && has_fdignore {
+            let candidate = dir_buf.join(".fdignore");
+            if candidate.is_file() {
+                path_buf = Some(candidate);
+            }
+        }
+        let Some(path_buf) = path_buf else {
+            return self.clone();
+        };
         let gitignore = Gitignore::new(&path_buf);
         if let Some(err) = gitignore.1 {
             if let Some(log) = log {
                 log.warn(format!(
                     "Error while loading ignore file {}: {}",
-                    path.display(),
+                    Path::from(&path_buf).display(),
                     err
                 ))
             }
+        }
+        if gitignore.0.is_empty() {
+            return self.clone();
         }
         let mut stack = self.0.as_ref().clone();
         stack.push(gitignore.0);
@@ -278,7 +315,7 @@ impl<'a> Walk<'a> {
         // Skip hidden files
         if !self.hidden {
             if let Some(name) = entry.path.file_name_cstr() {
-                if name.to_string_lossy().starts_with('.') {
+                if name.to_bytes().starts_with(b".") {
                     return;
                 }
             }
@@ -364,15 +401,15 @@ impl<'a> Walk<'a> {
             return;
         }
 
-        let gitignore = if self.no_ignore {
-            gitignore
-        } else {
-            gitignore.push(&path, self.log)
-        };
-
         match fs::read_dir(path.to_path_buf()) {
             Ok(rd) => {
-                for entry in Self::sorted_entries(path, rd) {
+                let raw_entries: Vec<DirEntry> = rd.filter_map(|e| e.ok()).collect();
+                let gitignore = if self.no_ignore {
+                    gitignore
+                } else {
+                    gitignore.push_from_entries(&path, &raw_entries, self.log)
+                };
+                for entry in Self::sorted_entries(path, raw_entries) {
                     let gitignore = gitignore.clone();
                     scope.spawn(move |s| {
                         self.visit_entry(entry, dev, s, level + 1, gitignore, state)
@@ -385,9 +422,16 @@ impl<'a> Walk<'a> {
 
     #[cfg(unix)]
     fn sort_dir_entries_by_inode(entries: &mut [DirEntry]) {
-        use rayon::prelude::ParallelSliceMut;
+        if entries.len() <= 1 {
+            return;
+        }
         use std::os::unix::fs::DirEntryExt;
-        entries.par_sort_unstable_by_key(|entry| entry.ino())
+        if entries.len() < 1024 {
+            entries.sort_unstable_by_key(|entry| entry.ino());
+        } else {
+            use rayon::prelude::ParallelSliceMut;
+            entries.par_sort_unstable_by_key(|entry| entry.ino());
+        }
     }
 
     #[cfg(not(unix))]
@@ -398,12 +442,11 @@ impl<'a> Walk<'a> {
     /// Sorts dir entries so that regular files are at the end.
     /// Because each worker's queue is a LIFO, the files would be picked up first and the
     /// dirs would be on the other side, amenable for stealing by other workers.
-    fn sorted_entries(parent: Path, rd: ReadDir) -> impl Iterator<Item = Entry> {
+    fn sorted_entries(parent: Path, mut entries: Vec<DirEntry>) -> impl Iterator<Item = Entry> {
         let mut files = vec![];
         let mut links = vec![];
         let mut dirs = vec![];
         let path = Arc::new(parent);
-        let mut entries: Vec<DirEntry> = rd.filter_map(|e| e.ok()).collect();
         // Accessing entries in the order of identifiers should be faster on rotational drives
         Self::sort_dir_entries_by_inode(&mut entries);
         entries

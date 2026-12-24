@@ -51,14 +51,20 @@ impl PathSelector {
 
     /// Returns true if the given path fully matches this selector.
     pub fn matches_full_path(&self, path: &Path) -> bool {
+        if self.included_names.is_empty()
+            && self.included_paths.is_empty()
+            && self.excluded_paths.is_empty()
+        {
+            return true;
+        }
         self.with_absolute_path(path, |path| {
             let name = path
                 .file_name_cstr()
-                .map(|s| s.to_string_lossy().to_string())
+                .map(|s| s.to_string_lossy())
                 .unwrap_or_default();
-            let name = name.as_ref();
             let path = path.to_string_lossy();
-            (self.included_names.is_empty() || self.included_names.iter().any(|p| p.matches(name)))
+            (self.included_names.is_empty()
+                || self.included_names.iter().any(|p| p.matches(name.as_ref())))
                 && (self.included_paths.is_empty()
                     || self.included_paths.iter().any(|p| p.matches(&path)))
                 && self.excluded_paths.iter().all(|p| !p.matches(&path))
@@ -71,6 +77,9 @@ impl PathSelector {
     /// 1. all its components match a prefix of at least one include filter,
     /// 2. it doesn't match any of the exclude filters ending with `**` pattern.
     pub fn matches_dir(&self, path: &Path) -> bool {
+        if self.included_paths.is_empty() && self.excluded_paths.is_empty() {
+            return true;
+        }
         self.with_absolute_path(path, |path| {
             let mut path = path.to_string_lossy();
             if !path.ends_with(MAIN_SEPARATOR) {
