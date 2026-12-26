@@ -253,19 +253,18 @@ impl FsCommand {
     }
 
     /// Returns a random temporary file name in the same directory, guaranteed to not collide with
-    /// any other file in the same directory
+    /// any other file in the same directory and bounded in length so long filenames do not fail
+    /// with `ENAMETOOLONG` when renamed.
     pub fn temp_file(path: &Path) -> Path {
-        let mut name = path
+        let _ = path
             .file_name()
             .expect("must be a regular file with a name");
-        name.push(".");
-        name.push(
-            rand::thread_rng()
-                .sample_iter(&Alphanumeric)
-                .take(24)
-                .map(char::from)
-                .collect::<String>(),
-        );
+        let suffix: String = rand::thread_rng()
+            .sample_iter(&Alphanumeric)
+            .take(24)
+            .map(char::from)
+            .collect();
+        let name = format!(".fclones.{suffix}");
         match path.parent() {
             Some(parent) => parent.join(Path::from(name)),
             None => Path::from(name),
@@ -1107,6 +1106,50 @@ mod test {
             temp.file_name().unwrap().len()
         );
         assert_eq!(path.parent(), temp.parent());
+    }
+
+    #[test]
+    fn test_temp_file_name_bounded_for_long_filenames() {
+        let long_ascii = format!("/foo/{}", "a".repeat(250));
+        let path = Path::from(long_ascii);
+        let temp = FsCommand::temp_file(&path);
+        assert_ne!(path, temp);
+        assert_eq!(path.parent(), temp.parent());
+        assert!(temp.file_name().unwrap().len() <= 64);
+
+        let long_utf8 = format!("/foo/{}", "🏃".repeat(60));
+        let path_utf8 = Path::from(long_utf8);
+        let temp_utf8 = FsCommand::temp_file(&path_utf8);
+        assert_ne!(path_utf8, temp_utf8);
+        assert_eq!(path_utf8.parent(), temp_utf8.parent());
+        assert!(temp_utf8.file_name().unwrap().len() <= 64);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_hard_link_command_handles_long_filename() {
+        with_dir("dedupe/hard_link_long_filename", |root| {
+            let log = StdLog::new();
+            let file_path_1 = root.join("orig.txt");
+            let file_path_2 = root.join(format!("{}.txt", "a".repeat(241)));
+            write_file(&file_path_1, "foo");
+            write_file(&file_path_2, "foo");
+
+            let file_1 = PathAndMetadata::new(Path::from(&file_path_1)).unwrap();
+            let file_2 = PathAndMetadata::new(Path::from(&file_path_2)).unwrap();
+            let cmd = FsCommand::HardLink {
+                target: Arc::new(file_1),
+                link: file_2,
+            };
+            cmd.execute(true, &log).unwrap();
+
+            assert!(file_path_1.exists());
+            assert!(file_path_2.exists());
+            assert_eq!(
+                FileId::new(&Path::from(&file_path_1)).unwrap(),
+                FileId::new(&Path::from(&file_path_2)).unwrap()
+            );
+        })
     }
 
     #[test]
