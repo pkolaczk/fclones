@@ -884,7 +884,7 @@ fn deduplicate_by_extents(files: &mut Vec<FileInfo>, progress: &dyn Fn(u64)) -> 
         *id_counts.entry(f.id).or_default() += 1;
     }
 
-    let mut seen_extents: HashSet<Vec<(u64, u64)>> = HashSet::new();
+    let mut seen_extents = HashSet::new();
     let mut seen_ids: HashSet<FileId> = HashSet::new();
     let original_len = files.len();
     files.retain(|f| {
@@ -1864,6 +1864,47 @@ mod test {
             assert_eq!(results.len(), 2);
             assert_eq!(results[0].files.len(), 1);
             assert_eq!(results[1].files.len(), 1);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sparse_reflinks_at_different_offsets() {
+        use std::os::fd::AsRawFd;
+
+        if !cached_reflink_supported() {
+            return;
+        }
+        with_dir("main/sparse_reflinks_at_different_offsets", |root| {
+            // Share one data extent, but place the hole on opposite sides of it.
+            const BLOCK: u64 = 256 * 1024;
+            let a = root.join("a");
+            let b = root.join("b");
+            std::fs::write(&a, vec![0x5a; BLOCK as usize]).unwrap();
+            let src = OpenOptions::new().read(true).write(true).open(&a).unwrap();
+            src.set_len(2 * BLOCK).unwrap();
+            let dst = File::create(&b).unwrap();
+            let range = libc::file_clone_range {
+                src_fd: src.as_raw_fd().into(),
+                src_offset: 0,
+                src_length: BLOCK,
+                dest_offset: BLOCK,
+            };
+            // SAFETY: both descriptors and the clone range live through the ioctl.
+            let rc = unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONERANGE, &range) };
+            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+
+            // Independent copies make the regression independent of which file is seen first.
+            for (path, name) in [(&a, "copy-a"), (&b, "copy-b")] {
+                std::fs::write(root.join(name), std::fs::read(path).unwrap()).unwrap();
+            }
+            let config = GroupConfig {
+                paths: vec![root.into()],
+                ..GroupConfig::default()
+            };
+            let groups = group_files(&config, &test_log()).unwrap();
+            assert_eq!(groups.len(), 2);
+            assert!(groups.iter().all(|g| g.files.len() == 2));
         });
     }
 

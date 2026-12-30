@@ -487,13 +487,14 @@ pub(crate) fn get_file_extents(path: &Path) -> io::Result<Vec<(u64, u64)>> {
     Ok(extents)
 }
 
-/// Returns the full physical extent map of a file as a list of
-/// (physical_offset, contiguous_length) pairs.
+/// Returns (logical offset, physical offset, length) for each extent.
+/// Holes are implicit in FIEMAP, so the same physical data can appear
+/// at different offsets in two sparse files of equal length.
 ///
 /// Returns `Ok(Vec::new())` if the file has no shared (reflinked) extents,
 /// since non-shared extent collisions are meaningless on filesystems like ext4.
 #[cfg(target_os = "linux")]
-pub(crate) fn get_file_extents(path: &Path) -> io::Result<Vec<(u64, u64)>> {
+pub(crate) fn get_file_extents(path: &Path) -> io::Result<Vec<(u64, u64, u64)>> {
     use crate::rlimit::RLIMIT_OPEN_FILES;
 
     let _open_files_guard = RLIMIT_OPEN_FILES.clone().access_owned();
@@ -505,7 +506,7 @@ pub(crate) fn get_file_extents(path: &Path) -> io::Result<Vec<(u64, u64)>> {
         if extent.fe_flags.contains(fiemap::FiemapExtentFlags::SHARED) {
             has_shared = true;
         }
-        result.push((extent.fe_physical, extent.fe_length));
+        result.push((extent.fe_logical, extent.fe_physical, extent.fe_length));
     }
     // Only return extents if any are marked SHARED by the kernel.
     // On filesystems without reflink support (ext4, tmpfs), independent files
