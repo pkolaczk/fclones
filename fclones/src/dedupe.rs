@@ -886,6 +886,69 @@ fn partition(
     })
 }
 
+// Btrfs assigns a separate st_dev to each subvolume, but all subvolumes of
+// one filesystem can share extents. Keep st_dev for hardlinks and FileId.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ReflinkDevice {
+    Device(u64),
+    Btrfs([u8; 16]),
+}
+
+#[cfg(target_os = "linux")]
+fn probe_reflink_device(p: &PathAndMetadata) -> io::Result<ReflinkDevice> {
+    use nix::sys::statfs::{fstatfs, BTRFS_SUPER_MAGIC};
+    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(p.path.to_path_buf())?;
+    // Never populate the cache from a path replaced after the metadata scan.
+    if FileId::from_metadata(&file.metadata()?) != p.metadata.file_id() {
+        return Err(io::Error::from(ErrorKind::InvalidData));
+    }
+    if fstatfs(&file)?.filesystem_type() != BTRFS_SUPER_MAGIC {
+        return Ok(ReflinkDevice::Device(p.metadata.device_id()));
+    }
+
+    // linux/btrfs.h: btrfs_ioctl_fs_info_args is 1 KiB. Only request the FSID.
+    #[repr(C)]
+    struct FsInfo {
+        max_id: u64,
+        num_devices: u64,
+        fsid: [u8; 16],
+        rest: [u8; 992],
+    }
+    nix::ioctl_read!(btrfs_fs_info, 0x94, 31, FsInfo);
+    let mut info = FsInfo {
+        max_id: 0,
+        num_devices: 0,
+        fsid: [0; 16],
+        rest: [0; 992],
+    };
+    // SAFETY: the descriptor is live and the zeroed buffer matches the kernel ABI.
+    unsafe { btrfs_fs_info(file.as_raw_fd(), &mut info)? };
+    Ok(ReflinkDevice::Btrfs(info.fsid))
+}
+
+#[cfg(target_os = "linux")]
+fn reflink_device_id(
+    p: &PathAndMetadata,
+    cache: &dashmap::DashMap<u64, ReflinkDevice>,
+) -> ReflinkDevice {
+    let dev = p.metadata.device_id();
+    if let Some(id) = cache.get(&dev) {
+        return *id;
+    }
+    // Do not hold a shard lock across I/O or cache a transient open/ioctl error.
+    let Ok(id) = probe_reflink_device(p) else {
+        return ReflinkDevice::Device(dev);
+    };
+    cache.insert(dev, id);
+    id
+}
+
 /// Generates a list of commands that will remove the redundant files in the groups provided
 /// by the `groups` iterator.
 ///
@@ -924,7 +987,8 @@ where
     P: Into<Path> + AsRef<Path> + fmt::Debug + Send + 'a,
 {
     let devices = DiskDevices::new(&HashMap::new());
-    let disallow_cross_device = op == DedupeOp::HardLink || op == DedupeOp::RefLink;
+    #[cfg(target_os = "linux")]
+    let reflink_devices = dashmap::DashMap::new();
     groups
         .into_iter()
         .enumerate()
@@ -932,10 +996,19 @@ where
         .map(move |(i, group)| {
             let mut commands = Vec::new();
             if let Some(group) = fetch_files_metadata(group, log) {
-                let groups = if disallow_cross_device {
-                    group.partition_by_key(|p| p.metadata.device_id())
-                } else {
-                    vec![group]
+                let groups = match op {
+                    #[cfg(target_os = "linux")]
+                    DedupeOp::RefLink
+                        if group.files.windows(2).any(|pair| {
+                            pair[0].metadata.device_id() != pair[1].metadata.device_id()
+                        }) =>
+                    {
+                        group.partition_by_key(|p| reflink_device_id(p, &reflink_devices))
+                    }
+                    DedupeOp::HardLink | DedupeOp::RefLink => {
+                        group.partition_by_key(|p| p.metadata.device_id())
+                    }
+                    _ => vec![group],
                 };
                 for group in groups {
                     match partition(group, config, log) {
@@ -1487,6 +1560,67 @@ mod test {
                 .iter()
                 .all(|f| f.path.to_path_buf().starts_with(&root_b)));
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reflink_probe_failure_does_not_poison_cache() {
+        with_dir("dedupe/reflink_probe_failure", |root| {
+            let path = root.join("original");
+            create_file(&path);
+            let p = PathAndMetadata::new(Path::from(&path)).unwrap();
+            let cache = dashmap::DashMap::new();
+            fs::rename(&path, root.join("moved")).unwrap();
+            assert_eq!(
+                reflink_device_id(&p, &cache),
+                ReflinkDevice::Device(p.metadata.device_id())
+            );
+            assert!(cache.is_empty());
+            fs::rename(root.join("moved"), &path).unwrap();
+            let id = reflink_device_id(&p, &cache);
+            assert_eq!(cache.len(), 1);
+            fs::remove_file(path).unwrap();
+            assert_eq!(reflink_device_id(&p, &cache), id);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a Btrfs test directory and btrfs-progs"]
+    fn only_reflinks_cross_btrfs_subvolumes() {
+        with_dir("dedupe/cross_subvolume", |root| {
+            let subvol = root.join("subvol");
+            let btrfs = |op| {
+                assert!(std::process::Command::new("btrfs")
+                    .args(["subvolume", op])
+                    .arg(&subvol)
+                    .status()
+                    .unwrap()
+                    .success());
+            };
+            btrfs("create");
+            let a = root.join("a");
+            let b = subvol.join("b");
+            write_file(&a, "foo");
+            write_file(&b, "foo");
+            let group = FileGroup {
+                file_len: FileLen(3),
+                file_hash: FileHash::from_str("00").unwrap(),
+                files: vec![Path::from(&a), Path::from(&b)],
+            };
+            let config = DedupeConfig::default();
+            let log = StdLog::new();
+            let count = |op| {
+                dedupe(vec![group.clone()], op, &config, &log)
+                    .map(|(_, cmds)| cmds.len())
+                    .sum::<usize>()
+            };
+            let hardlinks = count(DedupeOp::HardLink);
+            let reflinks = count(DedupeOp::RefLink);
+            btrfs("delete");
+            assert_eq!(hardlinks, 0);
+            assert_eq!(reflinks, 1);
+        });
     }
 
     #[test]
